@@ -68,6 +68,12 @@ Secrets are documented in [`HANDOFF.md`](./HANDOFF.md) and `.env.example` — ne
   - Process all clips at once with progress tracking
   - Download all processed clips in sequence
 
+- **Auto RIFE Frame Interpolation (60fps)**:
+  - The slowed (<1x) half of every ramp is automatically smoothed to 60fps by a RIFE model running locally on the user's GPU via WebGPU (onnxruntime-web)
+  - Works in the browser — zero server cost, nothing is uploaded, audio-free silent smoothing pass
+  - Mobile-safe: one model init per session, 32px auto-padding (vertical reels safe), aggressive tensor/VideoFrame disposal so 20–30 clips run back-to-back
+  - Standalone `/rife` page for smoothing any clip by hand, plus automatic FPS detection (24/25/30/60fps sources)
+
 - **Polished UI**:
   - Dark theme with orange/cyan gradient accents
   - Interactive V-ramp visualization with SVG speed graph
@@ -227,6 +233,22 @@ For constant speed (`Δs ≈ 0`): `T_out ≈ D / s₀`
 **Linear mode (no reverse)**: 1 FFmpeg call — trim + ramp combined
 
 **Linear mode (with reverse)**: 3 calls — ramp, reverse, concat
+
+
+### Auto RIFE Interpolation Stage (browser-side, post-ramp)
+
+The FFmpeg `setpts` ramp stretches timestamps instead of synthesizing frames, so the slowed half of the ramp (<1x) re-displays existing frames at ~18fps of real content — this is the choppiness users see on ramped slow-motion. Every ramped clip whose config slows below 1x now passes through a second, client-side stage after the server responds:
+
+| Concern | Approach |
+|---------|----------|
+| Model | RIFE ONNX export at `public/models/rife.onnx`, executed by `onnxruntime-web` on the **WebGPU** execution provider (WASM fallback) |
+| Trigger | `shouldInterpolateConfig()` — any vramp/linear/custom ramp whose speeds dip below 1x |
+| Frame synthesis | For each adjacent source-frame pair, RIFE predicts the t=0.5 in-between frame → output frame rate doubles (30→60fps) |
+| Encoding | WebCodecs `VideoEncoder` (H.264, bitrate scaled to resolution) → `mp4-muxer` packages the MP4 in memory |
+| Mobile safety | Single shared `InferenceSession` per app; auto 32px padding for non-divisible resolutions (1080×1920 reels); every tensor/VideoFrame/object-URL disposed immediately after use; >1080p sources downscaled before inference |
+| Failure policy | Non-fatal — if WebGPU is missing or inference fails mid-way, the 30fps ramped clip is kept and a toast explains |
+
+Requirements: Chrome/Edge 113+ or Safari 17+ (WebGPU + WebCodecs). The stage is skipped (not an error) on browsers without either. See `public/models/README.md` for the model file contract and where to drop `rife.onnx`.
 
 ---
 

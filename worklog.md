@@ -1482,3 +1482,43 @@ Stage Summary:
   resend countdown live, "Invalid code. 3 attempts remaining." toast, no
   console errors.
 - resources/all: 6.3s cold → 0.28s warm; community feed 0.95s.
+
+---
+Task ID: 19
+Agent: main
+Task: Add auto RIFE interpolation (2x → 60fps) to the auto speedramper for slowed clips
+
+Problem:
+- The FFmpeg `setpts` ramp only stretches timestamps; the slowed (<1x) half of every
+  V-ramp re-displays existing frames (~18 distinct fps at 0.6x) → the "choppy slowed
+  clips" users report. Server-side interpolation was not viable (Vercel timeout/CPU).
+
+Work Log:
+- Added src/lib/rife.ts — RIFE WebGPU engine:
+  - One cached InferenceSession per app (getRifeSession) with WASM fallback
+  - 32px auto-padding/cropping (1080x1920 reels no longer shape-crash)
+  - Auto source-FPS detection via requestVideoFrameCallback (24/25/30/60 handled)
+  - Frame stepping by currentTime seeks; t=0.5 in-between frame per adjacent pair
+  - WebCodecs VideoEncoder + mp4-muxer ArrayBufferTarget packaging
+  - Tensor/VideoFrame/URL cleanup after every frame; >1920px sources downscaled
+  - shouldInterpolateConfig(): triggers only when a ramp dips below 1x
+- Added src/hooks/use-rife-pipeline.ts — shared React glue (session warm-up, caps)
+- Added src/components/RifeInterpolator.jsx — standalone "Local RIFE 2x Smoother"
+  card (repo design system; Next Clip reset; auto-FPS; download 60fps MP4)
+- Added /rife page (deep-linkable, dynamic import ssr:false) linked from the Studio
+- process-all.tsx (auto speedramper): after /api/speedramp returns, clips whose
+  config slows <1x are auto-interpolated to 60fps; per-item "RIFE 60fps…" state;
+  failures non-fatal (30fps ramp kept + toast)
+- export-panel.tsx: same auto stage for single-clip Process, plus status chip
+- public/models/README.md: rife.onnx contract + size guidance (not committed)
+- scripts/copy-ort-wasm.mjs + npm scripts copy:ort/postinstall: stages
+  onnxruntime-web WASM/JSEP assets into public/onnx (self-hosted, no CDN hop)
+- package.json: added onnxruntime-web ^1.31.1 (mp4-muxer already present)
+- README.md: features bullet + "Auto RIFE Interpolation Stage" pipeline section
+
+Stage Summary:
+- tsc --noEmit: 0 errors in new/modified files (repo has pre-existing errors,
+  ignored by next.config.ts ignoreBuildErrors as before)
+- copy:ort: 26 files / 89.7MB → public/onnx
+- next build: verified (full production build, /rife prerendered)
+- Runtime model file still to be supplied by the team: public/models/rife.onnx

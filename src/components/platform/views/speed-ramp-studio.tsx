@@ -1,8 +1,9 @@
 'use client';
 
 import React from 'react';
+import Link from 'next/link';
 import { SpeedRampApp } from '@/components/speed-ramp-app';
-import { Zap, Cpu } from 'lucide-react';
+import { Zap, Cpu, Sparkles } from 'lucide-react';
 
 export function SpeedRampStudio({ onPublishClip }: { onPublishClip: (file: File) => void }) {
   return (
@@ -25,11 +26,21 @@ export function SpeedRampStudio({ onPublishClip }: { onPublishClip: (file: File)
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.03] border border-white/5">
-            <Cpu className="w-3 h-3 text-cyan-400" />
-            <span className="text-[10px] font-mono-display uppercase tracking-[0.2em] text-neutral-400">
-              Powered by FFmpeg
-            </span>
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/[0.03] border border-white/5">
+              <Cpu className="w-3 h-3 text-cyan-400" />
+              <span className="text-[10px] font-mono-display uppercase tracking-[0.2em] text-neutral-400">
+                Powered by FFmpeg
+              </span>
+            </div>
+            <Link href="/rife"
+              className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-cyan-500/10 border border-cyan-500/20 hover:bg-cyan-500/20 transition-all duration-300 ease-snap"
+              title="Slowed ramp sections are auto-smoothed to 60fps with RIFE on WebGPU">
+              <Sparkles className="w-3 h-3 text-cyan-400" />
+              <span className="text-[10px] font-mono-display uppercase tracking-[0.2em] text-cyan-400">
+                RIFE 60fps
+              </span>
+            </Link>
           </div>
         </div>
       </section>

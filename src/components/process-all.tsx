@@ -2,14 +2,15 @@
 
 import React, { useState, useCallback } from 'react';
 import { useAppStore } from '@/lib/store';
-import { PlayCircle, Loader2, CheckCircle2, AlertCircle, Film, Combine, Download } from 'lucide-react';
+import { PlayCircle, Loader2, CheckCircle2, AlertCircle, Film, Combine, Download, Sparkles } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { uploadInChunks, DIRECT_UPLOAD_LIMIT } from '@/lib/chunked-client';
+import { shouldInterpolateConfig, checkRifeCapabilities } from '@/lib/rife';
 
 interface ProcessAllProgress {
   clipId: string;
   clipName: string;
-  status: 'pending' | 'processing' | 'done' | 'error';
+  status: 'pending' | 'processing' | 'interpolating' | 'done' | 'error';
   error?: string;
 }
 
@@ -47,6 +48,11 @@ export function ProcessAll() {
 
     let successCount = 0;
     let failCount = 0;
+    let smoothedCount = 0;
+
+    // RIFE interpolation only works on WebGPU-capable browsers — when it is
+    // unavailable the batch degrades gracefully to the plain FFmpeg ramp.
+    const rifeCaps = checkRifeCapabilities();
 
     for (let i = 0; i < processableClips.length; i++) {
       const clip = processableClips[i];
@@ -88,7 +94,45 @@ export function ProcessAll() {
           throw new Error(errorMsg);
         }
 
-        const blob = await response.blob();
+        let blob = await response.blob();
+
+        // ---- AUTO RIFE INTERPOLATION (60fps smoothing stage) ----
+        // The FFmpeg setpts ramp re-displays frames in the slowed half of
+        // the ramp (<1x), which is exactly where the choppy judder the
+        // user reports comes from. When the config slows any segment below
+        // 1x AND the browser has WebGPU + WebCodecs, RIFE synthesizes the
+        // missing in-between frames on the GPU and doubles the output to
+        // 60fps. Audio is intentionally dropped in this stage (the muxer
+        // only carries video; setpts-ramped audio already drifts).
+        const wantsSmooth = shouldInterpolateConfig(clip.config);
+        if (wantsSmooth && rifeCaps.ok) {
+          setProgressItems((prev) => prev.map((p) => p.clipId === clip.id ? { ...p, status: 'interpolating' } : p));
+          setProcessingState({ isProcessing: true, currentClipId: clip.id, message: `RIFE-smoothing ${i + 1}/${processableClips.length} (30→60fps)` });
+          try {
+            const { interpolateVideoTo60fps } = await import('@/lib/rife');
+            const result = await interpolateVideoTo60fps(blob, {
+              onProgress: (pct) => setProcessingState({
+                isProcessing: true,
+                currentClipId: clip.id,
+                progress: Math.round(((i + pct / 100) / processableClips.length) * 100),
+                message: `RIFE ${pct}% — ${clip.originalName}`,
+              }),
+            });
+            if (!result.passthrough) {
+              blob = result.blob;
+              smoothedCount++;
+            }
+          } catch (rifeErr) {
+            // Non-fatal: keep the 30fps ramped clip if RIFE fails mid-way.
+            console.warn('[ProcessAll] RIFE interpolation failed, keeping 30fps ramped clip:', rifeErr);
+            toast({
+              title: 'RIFE smoothing skipped',
+              description: `${clip.originalName}: ${(rifeErr as Error)?.message || 'GPU interpolation failed'} — 30fps ramped clip kept.`,
+              variant: 'destructive',
+            });
+          }
+        }
+
         setClipProcessedBlob(clip.id, blob);
         setClipStatus(clip.id, 'done');
         setProgressItems((prev) => prev.map((p) => p.clipId === clip.id ? { ...p, status: 'done' } : p));
@@ -103,7 +147,7 @@ export function ProcessAll() {
 
     setProcessingState({ isProcessing: false, progress: 100, currentClipId: null, message: '' });
     setIsProcessingAll(false);
-    toast({ title: 'Batch processing complete', description: `${successCount} succeeded, ${failCount} failed.`, variant: failCount > 0 ? 'destructive' : 'default' });
+    toast({ title: 'Batch processing complete', description: `${successCount} succeeded, ${failCount} failed${smoothedCount > 0 ? `, ${smoothedCount} smoothed to 60fps via RIFE` : ''}.`, variant: failCount > 0 ? 'destructive' : 'default' });
   }, [processableClips, setClipStatus, setClipProcessedBlob, setProcessingState, toast]);
 
   const handleDownloadAll = useCallback(async () => {
@@ -140,12 +184,16 @@ export function ProcessAll() {
           {progressItems.map((item) => (
             <div key={item.clipId} className="flex items-center gap-2 px-3 py-2 rounded-xl bg-white/[0.02] border border-white/5">
               {item.status === 'pending' && <div className="w-4 h-4 rounded-full border border-white/10 shrink-0" />}
-              {item.status === 'processing' && <Loader2 className="w-4 h-4 text-violet-400 animate-spin shrink-0" />}
+              {(item.status === 'processing' || item.status === 'interpolating') && <Loader2 className="w-4 h-4 text-violet-400 animate-spin shrink-0" />}
               {item.status === 'done' && <CheckCircle2 className="w-4 h-4 text-cyan-400 shrink-0" />}
               {item.status === 'error' && <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />}
-              <Combine className="w-3 h-3 text-neutral-600 shrink-0" />
+              {item.status === 'interpolating' ? (
+                <Sparkles className="w-3 h-3 text-cyan-400 shrink-0" />
+              ) : (
+                <Combine className="w-3 h-3 text-neutral-600 shrink-0" />
+              )}
               <span className="text-xs text-neutral-400 truncate flex-1">{item.clipName}</span>
-              {item.status === 'processing' && <span className="text-[10px] font-mono-display text-violet-400 animate-pulse">Processing...</span>}
+              {(item.status === 'processing' || item.status === 'interpolating') && <span className="text-[10px] font-mono-display text-violet-400 animate-pulse">{item.status === 'interpolating' ? 'RIFE 60fps…' : 'Processing...'}</span>}
               {item.status === 'done' && <span className="text-[10px] font-mono-display text-cyan-400">Done</span>}
               {item.status === 'error' && <span className="text-[10px] font-mono-display text-red-400">Failed</span>}
             </div>
@@ -182,6 +230,10 @@ export function ProcessAll() {
       {processableClips.length === 0 && clips.length > 0 && (
         <p className="text-[10px] font-mono-display text-neutral-600 mt-2 text-center">All clips have been processed</p>
       )}
+
+      <p className="text-[10px] font-mono-display text-neutral-600 text-center leading-relaxed">
+        Ramps with slow-motion (&lt;1x) are auto-smoothed to 60fps with RIFE on your GPU{checkRifeCapabilities().ok ? '' : ' — this browser lacks WebGPU, clips stay 30fps'}
+      </p>
     </div>
   );
 }

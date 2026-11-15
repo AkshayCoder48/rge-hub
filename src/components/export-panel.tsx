@@ -2,9 +2,10 @@
 
 import React, { useState } from 'react';
 import { useAppStore, formatDuration, DEFAULT_CONFIG } from '@/lib/store';
-import { Download, Loader2, Film, Settings2, Clock, Gauge, Scissors, Combine, Zap, ChevronDown, ChevronUp, Code2, Upload } from 'lucide-react';
+import { Download, Loader2, Film, Settings2, Clock, Gauge, Scissors, Combine, Zap, ChevronDown, ChevronUp, Code2, Upload, Sparkles } from 'lucide-react';
 import type { SpeedRampConfig } from '@/lib/types';
 import { uploadInChunks, DIRECT_UPLOAD_LIMIT } from '@/lib/chunked-client';
+import { shouldInterpolateConfig } from '@/lib/rife';
 
 interface ExportPanelProps { clipId: string; onPublish?: (file: File) => void; }
 
@@ -121,7 +122,35 @@ export function ExportPanel({ clipId, onPublish }: ExportPanelProps) {
       }
 
       const blob = await response.blob();
-      setClipProcessedBlob(clipId, blob);
+
+      // ---- AUTO RIFE INTERPOLATION (60fps smoothing stage) ----
+      // Same rationale as ProcessAll: the setpts ramp re-displays frames in
+      // the slowed (<1x) half, which is the judder users report on ramped
+      // clips. When this ramp config slows below 1x, RIFE runs locally on
+      // WebGPU and doubles the output to 60fps. Failure is non-fatal: the
+      // 30fps ramped clip is kept.
+      const wantsSmooth = shouldInterpolateConfig(config);
+      if (wantsSmooth) {
+        const { checkRifeCapabilities, interpolateVideoTo60fps } = await import('@/lib/rife');
+        if (checkRifeCapabilities().ok) {
+          setProcessingState({ isProcessing: true, progress: 0, currentClipId: clipId, message: 'RIFE-smoothing slowed section (30→60fps)…' });
+          try {
+            const result = await interpolateVideoTo60fps(blob, {
+              onProgress: (pct) => setProcessingState({ isProcessing: true, progress: pct, currentClipId: clipId, message: `RIFE ${pct}% — synthesizing in-between frames…` }),
+              onStatus: (msg) => setProcessingState({ isProcessing: true, currentClipId: clipId, message: msg }),
+            });
+            if (!result.passthrough) setClipProcessedBlob(clipId, result.blob);
+          } catch (rifeErr) {
+            console.warn('[ExportPanel] RIFE interpolation failed, keeping 30fps ramped clip:', rifeErr);
+            setClipProcessedBlob(clipId, blob);
+          }
+        } else {
+          setClipProcessedBlob(clipId, blob);
+        }
+      } else {
+        setClipProcessedBlob(clipId, blob);
+      }
+
       setClipStatus(clipId, 'done');
       setProcessingState({ isProcessing: false, progress: 100, currentClipId: null, message: 'Complete!' });
     } catch (err) {
@@ -330,6 +359,26 @@ export function ExportPanel({ clipId, onPublish }: ExportPanelProps) {
                 <option value="slow">Slow</option>
               </select>
             </div>
+          </div>
+
+          {/* Auto RIFE interpolation toggle */}
+          <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-cyan-500/5 border border-cyan-500/15">
+            <div className="flex items-start gap-2 min-w-0">
+              <Sparkles className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-neutral-200">Auto RIFE interpolation → 60fps</p>
+                <p className="text-[10px] text-neutral-600 mt-0.5 leading-relaxed">
+                  Slowed (&lt;1x) sections get in-between frames synthesized locally on WebGPU. Runs automatically when this ramp slows below 1x.
+                </p>
+              </div>
+            </div>
+            <span className={`shrink-0 text-[10px] font-mono-display uppercase tracking-wider px-2 py-1 rounded-full ${
+              shouldInterpolateConfig(config)
+                ? 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30'
+                : 'bg-white/5 text-neutral-600 border border-white/5'
+            }`}>
+              {shouldInterpolateConfig(config) ? 'Auto · On' : 'Off'}
+            </span>
           </div>
 
           {/* Format & Codec */}
