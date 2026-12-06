@@ -1522,3 +1522,32 @@ Stage Summary:
 - copy:ort: 26 files / 89.7MB → public/onnx
 - next build: verified (full production build, /rife prerendered)
 - Runtime model file still to be supplied by the team: public/models/rife.onnx
+
+---
+Task ID: 20
+Agent: main
+Task: Replace email/OTP auth with Firebase Google Sign-In (only provider); fresh clean app; admin = k77893301@gmail.com; DB stays OnyxBase
+
+Problem:
+- User asked to remove ALL existing auth (email+password, OTP registration, password reset)
+  and use Google Sign-In via Firebase only, with k77893301@gmail.com as admin.
+- "start full app fresh clean all other accounts" → the old auth tables/flows removed; Google sign-in auto-creates fresh profiles in OnyxBase.
+
+Work Log:
+- package.json: + firebase ^13.4.0; − next-auth, prisma, @prisma/client; vercel.json buildCommand dropped "prisma generate"; prisma/ + db/ (custom.db) + src/lib/db.ts deleted.
+- NEW src/lib/firebase.ts — client init from NEXT_PUBLIC_FIREBASE_* env vars (getFirebaseApp/getFirebaseAuth/googleProvider, firebaseConfigured()).
+- NEW src/lib/firebase-verify.ts — server-side Firebase ID-token verification WITHOUT Admin SDK: RS256 vs Google's public JWKS (cached), iss/aud bound to project, exp/iat ±60s, sub + email_verified checks. Never throws; machine-readable codes.
+- NEW src/app/api/auth/google/route.ts — the ONLY sign-in route: verify ID token → get-or-create OnyxBase profile (username derived from email local-part w/ collision suffix; reserved names skipped) → mint HMAC session cookie. Admin resolved via session.ts isAdminUser (ADMIN_EMAIL).
+- auth-screen.tsx REWRITTEN (870 → ~200 lines): single "Continue with Google" button, popup + redirect fallback, precise firebase error copy (popup-blocked / unauthorized-domain / provider-not-enabled), config-missing warning card.
+- auth-context.tsx: logout now also signs out of client-side Firebase.
+- session.ts: default ADMIN_EMAIL → k77893301@gmail.com.
+- REMOVED routes: /api/auth/login, /register, /otp/send, /otp/verify, /reset-password. REMOVED libs: otp.ts, auth-idempotency.ts, mcpemail.ts, aisense.ts.
+- account DELETE: re-auth via fresh Firebase ID token (getIdToken(true)) + email-match against session, replacing the old password re-check.
+- settings-view.tsx: ChangePasswordCard (OTP flow, ~330 lines) → GoogleAccountCard (read-only identity + myaccount.google.com link); DangerZone password input removed, deletion sends ID token.
+- health route: OTP/email/MCPEmails/AISENSE probes → OnyxBase + Firebase-config + SESSION_SECRET.
+- .env.example / HANDOFF.md / README.md: Firebase env template, Authorized-Domains checklist, admin login docs updated (k77893301@gmail.com), MCPEmails/AISENSE sections removed.
+
+Stage Summary:
+- tsc --noEmit: 0 errors in new/modified files (33 pre-existing errors in untouched files remain, ignored by ignoreBuildErrors as before)
+- eslint: 0 new issues (auth-context runAttempt recursion error pre-exists on clean tree)
+- next build: ✓ Compiled successfully (25.8s), 16/16 pages; auth routes now: /api/auth/{google,logout,me} only

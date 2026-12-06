@@ -12,11 +12,11 @@ A Next.js web application that transforms ordinary videos into dramatic **revers
 
 This app was re-architected to eliminate the systemic "every operation takes ~2 minutes / says *server busy* but actually succeeded" failures. Key design:
 
-- **Email OTP without OnyxBase** — OTP state (hashed, 10-min expiry, 5 attempts) lives in
-  [AI SENSE temporary storage](https://aisenseapi.com/services/v1/storage) (24h object TTL, unguessable UUID refs),
-  and email delivery goes **directly to MCPEmails** from the server (`MCPEMAILS_API_KEY`) with OnyxBase's
-  connected credential as fallback. The API key is server-side only; the backend IP is what MCPEmails sees —
-  no client-IP spoofing. Wrong-code retries rotate the temp record (the new ref rides the error response).
+- **Google Sign-In (Firebase)** — the only sign-in method. The browser opens the Firebase Google
+  popup, the resulting ID token is verified server-side against Google's public JWKS
+  (`src/lib/firebase-verify.ts`, no Admin SDK / service account needed), and the app mints its own
+  HMAC session cookie. First sign-in auto-creates the OnyxBase profile — no separate registration,
+  no passwords, no OTP emails.
 - **No false failures** — mutations answer `{ success, data, requestId, durationMs }`, or `202
   { status: "processing", operationId }` for background work. Clients reconcile via `GET /api/operations/{id}`
   and show *Verifying…* instead of a failure. A client timeout is never treated as an operation failure.
@@ -27,9 +27,9 @@ This app was re-architected to eliminate the systemic "every operation takes ~2 
   parallel with server-side pagination (`?page=&limit=`); admin stats are cached aggregates.
 - **Follow consistency** — counts derive from the canonical rel-record graph (cached 30s, mutated in place on
   confirmed writes — read-your-write, no `following=1/followers=0` splits).
-- **Password reset (fixed)** — a verified reset OTP issues a signed, 10-minute reset token; the reset route
-  verifies the token instead of re-reading a consumed OTP record (the old check could never pass).
-- **Observability** — every response carries `x-request-id` + `durationMs`; OTPs/passwords/keys are never
+- **No passwords on this platform** — identity, password and 2FA all live in the user's Google
+  account; destructive actions (account deletion) re-verify a FRESH Firebase ID token.
+- **Observability** — every response carries `x-request-id` + `durationMs`; tokens/keys are never
   logged. `GET /api/health` reports per-dependency status.
 
 Secrets are documented in [`HANDOFF.md`](./HANDOFF.md) and `.env.example` — never committed.
@@ -375,7 +375,7 @@ reserved and cannot be registered by anyone.
 ### How to open the Admin panel (phone or desktop)
 
 1. Open the site: `https://rge-hub.vercel.app` (in any mobile browser on your phone).
-2. Log in with the **admin email** (`railguyedits@gmail.com`) + its password.
+2. Sign in with the **admin Google account** (`k77893301@gmail.com`) — Continue with Google.
    - This is the normal login screen — no separate admin URL.
 3. After login, an **Admin** entry appears in the sidebar under a **Staff** section.
    - On phone: tap the red floating button (bottom-right) to open the sidebar, then tap **Admin**.

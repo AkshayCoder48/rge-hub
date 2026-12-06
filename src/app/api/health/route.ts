@@ -1,13 +1,11 @@
 /**
- * GET /api/health — dependency health check (PRD §38, OnyxBase PRD §38).
+ * GET /api/health — dependency health check.
  * Unauthenticated, always 200 (degraded states included) so monitors can
  * read component detail. Identifies WHICH dependency is unhealthy.
  */
 import { NextResponse } from 'next/server';
 import { newRequestId } from '@/lib/api-contract';
-import { hasDirectMcpemailsKey, pingDirect } from '@/lib/mcpemail';
 import { kvGet } from '@/lib/onyxbase';
-import * as aisense from '@/lib/aisense';
 
 export const dynamic = 'force-dynamic';
 
@@ -15,29 +13,22 @@ export async function GET() {
   const requestId = newRequestId();
   const t0 = Date.now();
 
-  const [onyx, sense, email] = await Promise.all([
-    kvGet('__health_probe__', 'default')
-      .then(() => ({ ok: true }))
-      .catch((e) => ({ ok: false, detail: e instanceof Error ? e.message : String(e) })),
-    (async () => {
-      try {
-        // Cheap write probe (tiny object, expires in 24h server-side).
-        const put = await aisense.put({ probe: 'rge-health', at: Date.now() });
-        return { ok: true, detail: `storage ok (${put.storageId.slice(0, 8)}…)` };
-      } catch (e) {
-        return { ok: false, detail: e instanceof Error ? e.message : String(e) };
-      }
-    })(),
-    hasDirectMcpemailsKey()
-      ? pingDirect()
-      : Promise.resolve({ ok: true, detail: 'direct key not set — OnyxBase email fallback in use' }),
-  ]);
+  const onyx = await kvGet('__health_probe__', 'default')
+    .then(() => ({ ok: true }))
+    .catch((e) => ({ ok: false, detail: e instanceof Error ? e.message : String(e) }));
+
+  const firebaseConfigured = Boolean(
+    process.env.NEXT_PUBLIC_FIREBASE_API_KEY &&
+      process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID &&
+      process.env.NEXT_PUBLIC_FIREBASE_APP_ID
+  );
 
   const components = {
     api: { ok: true },
-    otpTempStorage: sense,
-    email: email.ok ? { ok: true, detail: email.detail } : { ok: false, detail: email.detail },
     onyxbase: onyx,
+    firebase: firebaseConfigured
+      ? { ok: true, detail: 'client config present' }
+      : { ok: false, detail: 'NEXT_PUBLIC_FIREBASE_* env vars not set — Google Sign-In disabled' },
     sessionSecret: process.env.SESSION_SECRET
       ? { ok: true }
       : { ok: false, detail: 'SESSION_SECRET not set — derived fallback in use (sessions reset per deploy)' },
@@ -48,12 +39,12 @@ export async function GET() {
     {
       success: true,
       data: {
+        requestId,
         status: allOk ? 'healthy' : 'degraded',
         components,
+        durationMs: Date.now() - t0,
       },
-      requestId,
-      durationMs: Date.now() - t0,
     },
-    { headers: { 'x-request-id': requestId, 'Cache-Control': 'no-store' } }
+    { status: 200 }
   );
 }

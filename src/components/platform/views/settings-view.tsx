@@ -7,9 +7,8 @@
  *   Account     — inline edit of displayName / username / bio / avatar
  *                 (PATCH /api/profile/update, only-changed fields) with
  *                 email + "Member since" shown read-only.
- *   Security    — change password (OTP purpose=password_reset → verify →
- *                 resetToken → /api/auth/reset-password) and API key reveal
- *                 (GET /api/account/details).
+ *   Security    — Google account card (identity managed by Google) and
+ *                 API key reveal (GET /api/account/details).
  *   Preferences — localStorage-backed toggles (autoplay, confirm-before-
  *                 delete, reduced motion) applied instantly.
  *   Sign out    — ends the session.
@@ -19,11 +18,12 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '@/lib/auth-context';
 import { useToast } from '@/hooks/use-toast';
 import { usePreferences } from '@/lib/preferences';
-import { api, newIdempotencyKey, TIMEOUTS, type ApiError } from '@/lib/api-client';
+import { api, TIMEOUTS } from '@/lib/api-client';
 import { Switch } from '@/components/ui/switch';
 import { useAgentStore } from '@/lib/agent-store';
 import { maskApiKey, isConfigured } from '@/lib/agent/config';
 import type { AgentConfig } from '@/lib/agent/types';
+import { getFirebaseAuth } from '@/lib/firebase';
 import {
   User as UserIcon,
   ShieldCheck,
@@ -87,29 +87,6 @@ function sleep(ms: number): Promise<void> {
 /** Honest copy for a lost connection — no claims about future success. */
 const CONNECTION_PROBLEM =
   "Couldn't reach the server — check your connection and try again.";
-
-// ============ OTP contracts (mirrors auth-screen.tsx) ============
-
-/** POST /api/auth/otp/send success payload. */
-interface OtpSendData {
-  message: string;
-  alreadySent: boolean;
-  /** Server-issued reference for the code in flight — required to verify. */
-  otpRef: string;
-  expiresInMs: number;
-  purpose: 'registration' | 'password_reset';
-}
-
-/** POST /api/auth/otp/verify success payload. */
-interface OtpVerifyData {
-  verified: boolean;
-  purpose: 'registration' | 'password_reset';
-  /** Signed token authorizing /api/auth/reset-password. */
-  resetToken?: string;
-}
-
-/** Extra fields the OTP endpoints attach to error bodies. */
-type OtpError = ApiError & { otpRef?: string; remainingAttempts?: number };
 
 // ============ Profile shape ============
 
@@ -230,16 +207,13 @@ export function SettingsView({ onOpenSelfProfile, onOpenApiDocs }: SettingsViewP
         )}
       </SectionCard>
 
-      {/* ============ Security: change password ============ */}
+      {/* ============ Security: Google account ============ */}
       <SectionCard
         icon={KeyRound}
-        title="Change password"
-        subtitle="Verify with a code sent to your email"
+        title="Google account"
+        subtitle="You sign in with Google — your identity and password are managed there"
       >
-        <ChangePasswordCard
-          email={fetchState === 'ready' ? profile?.email : undefined}
-          onPasswordChanged={refresh}
-        />
+        <GoogleAccountCard email={fetchState === 'ready' ? profile?.email : undefined} />
       </SectionCard>
 
       {/* ============ Security: API key ============ */}
@@ -574,341 +548,51 @@ function AccountSection({
   );
 }
 
-// ============ Change password card ============
+// ============ Google account card ============
 
 /**
- * Inline multi-step flow: idle → code-sent → verified (→ done = reset to
- * idle). Mirrors auth-screen's forgot-password flow: OTP send with 60s
- * resend countdown + one silent retry on a lost response, verify carrying
- * rotated otpRefs, then a single reset POST with the signed resetToken.
+ * Read-only identity card: with Google Sign-In there is no password on
+ * this platform — the Google account IS the credential. Changing name /
+ * photo happens in the Google profile; the next sign-in syncs it here.
  */
-function ChangePasswordCard({
-  email,
-  onPasswordChanged,
-}: {
-  email?: string;
-  onPasswordChanged: () => void;
-}) {
-  const { toast } = useToast();
-  const [step, setStep] = useState<'idle' | 'code-sent' | 'verified'>('idle');
-  const [sending, setSending] = useState(false);
-  const [verifying, setVerifying] = useState(false);
-  const [resetting, setResetting] = useState(false);
-  const [code, setCode] = useState('');
-  const [otpRef, setOtpRef] = useState<string | null>(null);
-  const [resetToken, setResetToken] = useState<string | null>(null);
-  const [resendInSecs, setResendInSecs] = useState(0);
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-
-  // Live resend countdown (mirrors the 60s duplicate-send rate limit).
-  useEffect(() => {
-    if (resendInSecs <= 0) return;
-    const t = setTimeout(() => setResendInSecs((s) => (s > 0 ? s - 1 : 0)), 1000);
-    return () => clearTimeout(t);
-  }, [resendInSecs]);
-
-  /** Back to a clean idle state (also used for the terminal 'done' outcome). */
-  const resetFlow = useCallback(() => {
-    setStep('idle');
-    setCode('');
-    setOtpRef(null);
-    setResetToken(null);
-    setNewPassword('');
-    setConfirmPassword('');
-  }, []);
-
-  const handleSendCode = useCallback(async () => {
-    if (!email || !email.includes('@')) {
-      toast({
-        title: 'No email on file',
-        description: 'Your account has no email to send a code to.',
-        variant: 'destructive',
-      });
-      return;
-    }
-    if (sending || resendInSecs > 0) return;
-    setSending(true);
-    // One idempotency key for this action — the silent retry reuses it so
-    // the server replays instead of double-sending.
-    const idempotencyKey = newIdempotencyKey();
-    try {
-      const request = () =>
-        api<OtpSendData>('/api/auth/otp/send', {
-          method: 'POST',
-          body: { email, purpose: 'password_reset' },
-          idempotencyKey,
-          timeoutMs: TIMEOUTS.otpSend,
-        });
-      let res = await request();
-      let retried = false;
-      if (!res.success && (res.error?.code === 'REQUEST_TIMEOUT' || res.error?.code === 'NETWORK_ERROR')) {
-        // Lost response — outcome unknown. ONE silent retry, same key.
-        await sleep(1000);
-        retried = true;
-        res = await request();
-      }
-      if (res.success && res.data) {
-        // otpRef is required for verification — keep it for the verify call.
-        if (res.data.otpRef) setOtpRef(res.data.otpRef);
-        setCode('');
-        setStep('code-sent');
-        toast({
-          title: res.data.alreadySent ? 'Already sent' : 'Code sent',
-          description: res.data.alreadySent
-            ? 'That code is already in your inbox — enter it below'
-            : 'Check your email for the 6-digit code',
-        });
-        setResendInSecs(60);
-        return;
-      }
-      const err = res.error as OtpError | undefined;
-      if (err?.code === 'RATE_LIMITED') {
-        // Show the server message plus a live countdown; the button stays
-        // disabled until the window clears.
-        const secs = typeof err.retryAfterSecs === 'number' && err.retryAfterSecs > 0 ? err.retryAfterSecs : 60;
-        setResendInSecs(Math.min(Math.ceil(secs), 300));
-        if (retried) {
-          // The rate limit proves our first (timed-out) send actually landed
-          // — the code is in flight. Continue to the code step.
-          setCode('');
-          setStep('code-sent');
-          toast({ title: 'Code sent', description: err.message });
-        } else {
-          toast({ title: 'Please wait', description: err.message });
-        }
-        return;
-      }
-      if (err?.code === 'REQUEST_TIMEOUT' || err?.code === 'NETWORK_ERROR') {
-        toast({ title: 'Connection problem', description: CONNECTION_PROBLEM, variant: 'destructive' });
-        return;
-      }
-      toast({ title: 'Failed', description: err?.message ?? 'Failed to send code', variant: 'destructive' });
-    } finally {
-      setSending(false);
-    }
-  }, [email, sending, resendInSecs, toast]);
-
-  const handleVerifyCode = useCallback(async () => {
-    if (verifying) return;
-    if (!code || code.length < 6) {
-      toast({ title: 'Invalid code', description: 'Enter the 6-digit code', variant: 'destructive' });
-      return;
-    }
-    setVerifying(true);
-    const idempotencyKey = newIdempotencyKey();
-    try {
-      const request = () =>
-        api<OtpVerifyData>('/api/auth/otp/verify', {
-          method: 'POST',
-          body: { email, code, purpose: 'password_reset', ...(otpRef ? { otpRef } : {}) },
-          idempotencyKey,
-          timeoutMs: TIMEOUTS.auth,
-        });
-      let res = await request();
-      if (!res.success && (res.error?.code === 'REQUEST_TIMEOUT' || res.error?.code === 'NETWORK_ERROR')) {
-        // Lost response — outcome unknown. ONE silent retry, same key.
-        await sleep(1000);
-        res = await request();
-      }
-      if (res.success && res.data?.verified) {
-        if (!res.data.resetToken) {
-          toast({
-            title: 'Verification failed',
-            description: 'No reset token issued — please try again.',
-            variant: 'destructive',
-          });
-          return;
-        }
-        setOtpRef(null);
-        setResetToken(res.data.resetToken);
-        setStep('verified');
-        toast({ title: 'Verified!', description: 'Enter your new password' });
-        return;
-      }
-      const err = res.error as OtpError | undefined;
-      // CRITICAL: wrong-code errors rotate the temp record — carry the NEW
-      // otpRef into the next attempt (the attempt counter lives there).
-      if (err?.otpRef) setOtpRef(err.otpRef);
-      if (err?.code === 'REQUEST_TIMEOUT' || err?.code === 'NETWORK_ERROR') {
-        toast({ title: 'Connection problem', description: CONNECTION_PROBLEM, variant: 'destructive' });
-        return;
-      }
-      const left = err?.remainingAttempts;
-      toast({
-        title: 'Verification failed',
-        description:
-          left !== undefined
-            ? `${err?.message ?? 'Invalid code'} — ${left} attempt${left === 1 ? '' : 's'} left`
-            : (err?.message ?? 'Invalid code'),
-        variant: 'destructive',
-      });
-    } finally {
-      setVerifying(false);
-    }
-  }, [email, code, otpRef, verifying, toast]);
-
-  const handleResetPassword = useCallback(async () => {
-    if (resetting) return;
-    if (!newPassword || newPassword.length < 6) {
-      toast({ title: 'Weak password', description: 'Password must be at least 6 characters', variant: 'destructive' });
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      toast({ title: 'Mismatch', description: 'Passwords do not match', variant: 'destructive' });
-      return;
-    }
-    if (!resetToken) {
-      // The signed token is required (10-min TTL) — re-verify a new code.
-      toast({
-        title: 'Session expired',
-        description: 'Please verify a new code to reset your password',
-        variant: 'destructive',
-      });
-      resetFlow();
-      return;
-    }
-    setResetting(true);
-    const idempotencyKey = newIdempotencyKey();
-    try {
-      const res = await api<{ status?: string; user?: unknown }>('/api/auth/reset-password', {
-        method: 'POST',
-        body: { email, password: newPassword, resetToken },
-        idempotencyKey,
-        timeoutMs: TIMEOUTS.auth,
-      });
-      if (res.success) {
-        // The endpoint signs the user in — the shell session refreshes.
-        toast({ title: 'Password updated', description: 'Your new password is active' });
-        resetFlow();
-        onPasswordChanged();
-        return;
-      }
-      const err = res.error;
-      if (err?.code === 'RESET_TOKEN_INVALID') {
-        toast({ title: 'Reset failed', description: err.message, variant: 'destructive' });
-        resetFlow();
-        return;
-      }
-      toast({ title: 'Reset failed', description: err?.message ?? 'Failed to update password', variant: 'destructive' });
-    } finally {
-      setResetting(false);
-    }
-  }, [email, newPassword, confirmPassword, resetToken, resetting, toast, resetFlow, onPasswordChanged]);
-
-  if (step === 'idle') {
-    return (
-      <div className="space-y-4">
-        <p className="font-inter text-sm text-zinc-400 leading-relaxed">
-          We&apos;ll send a 6-digit verification code to your email (shown above)
-          {email ? (
-            <>
-              {' '}
-              — <span className="text-zinc-300">{email}</span>
-            </>
-          ) : null}
-          .
-        </p>
-        <button
-          onClick={handleSendCode}
-          disabled={sending || resendInSecs > 0 || !email}
-          className={PRIMARY_BTN_CLS}
-        >
-          {sending ? (
-            <>
-              <Loader2 className="w-4 h-4 animate-spin" /> Sending code…
-            </>
-          ) : (
-            'Send code'
-          )}
-        </button>
-        {resendInSecs > 0 && !sending && (
-          <p className="text-[10px] font-manrope text-zinc-600 text-center">
-            You can request a new code in {resendInSecs}s
-          </p>
-        )}
-      </div>
-    );
-  }
-
-  if (step === 'code-sent') {
-    return (
-      <div className="space-y-4">
-        <div>
-          <label className={LABEL_CLS}>Verification Code</label>
-          <input
-            type="text"
-            inputMode="numeric"
-            maxLength={6}
-            value={code}
-            onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
-            placeholder="000000"
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') handleVerifyCode();
-            }}
-            className="w-full px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-2xl text-center text-white font-manrope tracking-[0.5em] placeholder:text-zinc-700 focus:border-[#ef233c] focus:outline-none transition-all"
-          />
-        </div>
-        <button onClick={handleVerifyCode} disabled={verifying} className={`${PRIMARY_BTN_CLS} w-full`}>
-          {verifying ? (
-            <>
-              <Loader2 className="w-4 h-4 animate-spin" /> Verifying…
-            </>
-          ) : (
-            'Verify'
-          )}
-        </button>
-        <button
-          onClick={handleSendCode}
-          disabled={sending || verifying || resendInSecs > 0}
-          className="w-full text-center text-[10px] text-zinc-600 hover:text-zinc-400 transition-colors disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:text-zinc-600"
-        >
-          {resendInSecs > 0
-            ? `Didn't receive it? Resend available in ${resendInSecs}s`
-            : "Didn't receive it? Resend code"}
-        </button>
-      </div>
-    );
-  }
-
-  // step === 'verified'
+function GoogleAccountCard({ email }: { email?: string }) {
   return (
-    <div className="space-y-4">
-      <div>
-        <label className={LABEL_CLS}>New Password</label>
-        <input
-          type="password"
-          value={newPassword}
-          onChange={(e) => setNewPassword(e.target.value)}
-          placeholder="At least 6 characters"
-          className={INPUT_CLS}
-        />
+    <div className="space-y-3">
+      <div className="flex items-center gap-3 p-3 rounded-xl bg-black/60 border border-white/10">
+        <div className="w-9 h-9 rounded-full bg-white flex items-center justify-center shrink-0">
+          <svg viewBox="0 0 48 48" aria-hidden="true" style={{ width: 18, height: 18 }}>
+            <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+            <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+            <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+            <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+          </svg>
+        </div>
+        <div className="min-w-0 flex-1">
+          <p className="text-sm text-zinc-200 font-medium truncate">{email || 'Signed in with Google'}</p>
+          <p className="text-[11px] text-zinc-500 font-inter">
+            Managed by Google — there is no separate password on RGE Hub
+          </p>
+        </div>
+        <span className="shrink-0 text-[10px] font-manrope uppercase tracking-[0.15em] px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300">
+          Verified
+        </span>
       </div>
-      <div>
-        <label className={LABEL_CLS}>Confirm Password</label>
-        <input
-          type="password"
-          value={confirmPassword}
-          onChange={(e) => setConfirmPassword(e.target.value)}
-          placeholder="Repeat your new password"
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') handleResetPassword();
-          }}
-          className={INPUT_CLS}
-        />
-      </div>
-      <button onClick={handleResetPassword} disabled={resetting} className={`${PRIMARY_BTN_CLS} w-full`}>
-        {resetting ? (
-          <>
-            <Loader2 className="w-4 h-4 animate-spin" /> Updating…
-          </>
-        ) : (
-          'Reset password'
-        )}
-      </button>
+      <p className="text-[11px] text-zinc-600 font-inter leading-relaxed">
+        To change your email, password, or 2-step verification, visit{' '}
+        <a
+          href="https://myaccount.google.com/security"
+          target="_blank"
+          rel="noreferrer"
+          className="text-zinc-400 underline underline-offset-2 hover:text-white transition-colors"
+        >
+          your Google Account security page
+        </a>
+        . Your Google profile photo and name sync to RGE Hub automatically on sign-in.
+      </p>
     </div>
   );
 }
+
 
 // ============ API key card ============
 
@@ -1482,11 +1166,12 @@ function SignOutCard({ logout }: { logout: () => Promise<void> }) {
 // ============ Danger zone: delete account ============
 
 /**
- * Permanently deletes the signed-in account (PRD §11–§16).
+ * Permanently deletes the signed-in account.
  *
- * Destructive + explicit: the user must type DELETE and confirm their
- * current password (re-authenticated server-side). The server identifies
- * the account from the session cookie ONLY. After the server accepts the
+ * Destructive + explicit: the user must type DELETE; the deletion POST
+ * carries a FRESH Firebase ID token (re-authentication) which the server
+ * verifies against the session's email. The server identifies the
+ * account from the session cookie ONLY. After the server accepts the
  * deletion the UI transitions to the signed-out state immediately —
  * metadata is gone; any oversized blob cleanup finishes engine-side.
  */
@@ -1494,14 +1179,12 @@ function DangerZoneCard({ logout }: { logout: () => Promise<void> }) {
   const { toast } = useToast();
   const [open, setOpen] = useState(false);
   const [confirmText, setConfirmText] = useState('');
-  const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
-  const canConfirm = confirmText.trim() === 'DELETE' && password.length > 0 && !busy;
+  const canConfirm = confirmText.trim() === 'DELETE' && !busy;
 
   const reset = useCallback(() => {
     setOpen(false);
     setConfirmText('');
-    setPassword('');
     setBusy(false);
   }, []);
 
@@ -1509,10 +1192,18 @@ function DangerZoneCard({ logout }: { logout: () => Promise<void> }) {
     if (!canConfirm) return;
     setBusy(true);
     try {
+      // Re-authentication for the destructive action: pull a FRESH ID
+      // token from the signed-in Google session (forceRefresh = true, so
+      // not a cached one) and send it for server-side verification.
+      const fbAuth = getFirebaseAuth();
+      if (!fbAuth.currentUser) {
+        throw new Error('No active Google session — sign in again, then retry.');
+      }
+      const idToken = await fbAuth.currentUser.getIdToken(true);
       const res = await fetch('/api/account', {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ idToken }),
       });
       const data = (await res.json().catch(() => null)) as
         | { success?: boolean; error?: { message?: string; code?: string } }
@@ -1524,24 +1215,30 @@ function DangerZoneCard({ logout }: { logout: () => Promise<void> }) {
         return;
       }
       // Server accepted the deletion transition — clear this browser's
-      // agent data (chats/config live in localStorage) and sign out.
+      // agent data (chats/config live in localStorage), sign out of
+      // Firebase too, then transition to signed-out.
       try {
         useAgentStore.persist.clearStorage();
+      } catch {
+        /* best-effort */
+      }
+      try {
+        await getFirebaseAuth().signOut();
       } catch {
         /* best-effort */
       }
       toast({ title: 'Account deleted', description: 'Your account and data have been removed.' });
       await logout();
       reset();
-    } catch {
+    } catch (err) {
       toast({
-        title: 'Network error',
-        description: 'Could not reach the server. Check your connection and try again.',
+        title: 'Could not delete',
+        description: err instanceof Error ? err.message : 'Something went wrong. Check your connection and try again.',
         variant: 'destructive',
       });
       setBusy(false);
     }
-  }, [canConfirm, password, toast, logout, reset]);
+  }, [canConfirm, toast, logout, reset]);
 
   return (
     <section className="rounded-2xl bg-black/60 backdrop-blur-xl border border-[#ef233c]/25 p-6">
@@ -1590,21 +1287,9 @@ function DangerZoneCard({ logout }: { logout: () => Promise<void> }) {
               disabled={busy}
             />
           </div>
-          <div>
-            <label className={LABEL_CLS} htmlFor="del-password">
-              Your current password
-            </label>
-            <input
-              id="del-password"
-              type="password"
-              className={INPUT_CLS}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              autoComplete="current-password"
-              disabled={busy}
-            />
-          </div>
+          <p className="text-[11px] text-zinc-500 font-inter leading-relaxed">
+            You&apos;ll be asked to confirm your Google sign-in before the deletion runs.
+          </p>
           <div className="flex items-center gap-3">
             <button
               onClick={handleDelete}

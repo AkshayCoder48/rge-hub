@@ -159,6 +159,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
+    // Google Sign-In: also sign out of the client-side Firebase session
+    // so the next visit starts from the account picker, not a silent
+    // re-auth of the deleted/removed Google account.
+    try {
+      const { getFirebaseAuth } = await import('@/lib/firebase');
+      await getFirebaseAuth().signOut();
+    } catch {
+      // Firebase not configured / not loaded — the cookie is gone anyway.
+    }
     setUser(null);
     setStatus('unauthenticated');
   }, [clearRetryTimer]);

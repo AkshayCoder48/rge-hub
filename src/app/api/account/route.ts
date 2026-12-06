@@ -26,13 +26,13 @@
 import { NextRequest } from 'next/server';
 import {
   ONYXBASE_V5_ENABLED,
-  v5LoginAccount,
   v5Request,
   kvDelete,
   kvDeleteIdempotent,
   kvList,
   ONYXBASE_COLLECTIONS,
 } from '@/lib/onyxbase';
+import { verifyFirebaseIdToken } from '@/lib/firebase-verify';
 import {
   getProfile,
   listResourcesFast,
@@ -69,30 +69,36 @@ export async function DELETE(request: NextRequest) {
     const session = sessionResult.session;
 
     // ─── 2. Re-authentication (destructive action) ────────────────────────
-    const body = (await request.json().catch(() => null)) as { password?: string } | null;
-    const password = typeof body?.password === 'string' ? body.password : '';
-    if (!password) {
+    // Google Sign-In users have no password — re-authenticate with a fresh
+    // Firebase ID token (the client asks the signed-in Google session for
+    // one via currentUser.getIdToken()). The token must verify AND match
+    // the session's email.
+    const body = (await request.json().catch(() => null)) as { idToken?: string } | null;
+    const idToken = typeof body?.idToken === 'string' ? body.idToken.trim() : '';
+    if (!idToken) {
       meta.durationMs = Date.now() - t0;
-      return fail(ERROR_CODES.VALIDATION_ERROR, 'Confirm your current password to delete your account.', meta, { status: 400 });
+      return fail(ERROR_CODES.VALIDATION_ERROR, 'Confirm your Google sign-in to delete your account.', meta, { status: 400 });
     }
     const rl = allow(`acct-del:${clientIpFrom(request)}`, 5, 60 * 60_000);
     if (!rl.allowed) {
       meta.durationMs = Date.now() - t0;
       return fail(ERROR_CODES.RATE_LIMITED, 'Too many attempts. Please wait a moment.', meta, { status: 429, retryable: true, retryAfterSecs: rl.retryAfterSecs });
     }
-    if (ONYXBASE_V5_ENABLED) {
-      const check = await v5LoginAccount(session.email ?? '', password);
-      if (!check.ok) {
-        meta.durationMs = Date.now() - t0;
-        // Honest states (PRD §10) — only a real bad password is a 403.
-        if (check.code === 'RATE_LIMITED') {
-          return fail(ERROR_CODES.RATE_LIMITED, 'Too many attempts — please wait a moment and try again.', meta, { status: 429, retryable: true });
-        }
-        if (check.code === 'UPSTREAM_UNAVAILABLE') {
-          return fail(ERROR_CODES.UPSTREAM_UNAVAILABLE, 'The auth service is briefly unavailable — please retry.', meta, { status: 503, retryable: true });
-        }
-        return fail(ERROR_CODES.FORBIDDEN, 'Incorrect password. Your account was NOT deleted.', meta, { status: 403 });
-      }
+    const projectId =
+      process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || '';
+    if (!projectId) {
+      meta.durationMs = Date.now() - t0;
+      return fail(ERROR_CODES.INTERNAL_ERROR, 'Server auth configuration error.', meta, { status: 500 });
+    }
+    const verified = await verifyFirebaseIdToken(idToken, projectId);
+    if (!verified.ok) {
+      meta.durationMs = Date.now() - t0;
+      const status = verified.code === 'TOKEN_EXPIRED' || verified.code === 'TOKEN_BAD_SIGNATURE' ? 401 : 400;
+      return fail(status === 401 ? ERROR_CODES.UNAUTHENTICATED : ERROR_CODES.VALIDATION_ERROR, `Re-authentication failed: ${verified.error}`, meta, { status });
+    }
+    if (session.email && verified.claims.email !== session.email.toLowerCase().trim()) {
+      meta.durationMs = Date.now() - t0;
+      return fail(ERROR_CODES.FORBIDDEN, 'This Google account does not match the signed-in session. Nothing was deleted.', meta, { status: 403 });
     }
 
     // ─── 3. Idempotency probe: already deleted? ───────────────────────────

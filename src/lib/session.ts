@@ -222,7 +222,7 @@ export function isAdminUser(user: { email?: string; userId?: string; username?: 
     .filter(Boolean);
   if (user.userId && allowlist.includes(user.userId)) return true;
 
-  const adminEmail = (process.env.ADMIN_EMAIL || 'railguyedits@gmail.com').toLowerCase().trim();
+  const adminEmail = (process.env.ADMIN_EMAIL || 'k77893301@gmail.com').toLowerCase().trim();
   if (user.email && user.email.toLowerCase().trim() === adminEmail) return true;
 
   return false;
